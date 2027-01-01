@@ -1,0 +1,44 @@
+# Replace the example hosts, PVC templates and image before running.
+source:
+  collection: products9
+  url: https://solr9.example.org/solr
+  context: production
+target:
+  collection: products10
+  url: https://solr10.example.org/solr
+
+# Paths are resolved inside migration Jobs. Each source PVC is read-only.
+pvc: "data-{pod}"
+index: "{core}/data/index"
+work: /work
+kube:
+  image: registry.example.org/search/solradm-migration:1
+  work_pvc: migration-repository
+  cpu: 8
+  memory: 24Gi
+  scratch: 300Gi
+  # storage_class: local-nvme
+  # secret: migration-solr-target
+
+# build creates verified Lucene directories. direct writes to an empty live pilot.
+strategy: build
+# For production installation, prepare a fresh read-only target and set true.
+install: false
+location: /mnt/migration
+# repository: localfs
+# replicas: {NRT: 2, TLOG: 0, PULL: 1}
+prefix: vector_
+dimensions: 768
+slots: 50
+derived: []
+parallelism: 8
+parts: 1
+readers: 2
+writers: 4
+inflight: 4
+batch_bytes: 8388608
+batch_parents: 1000
+reader_heap: 2g
+writer_heap: 12g
+retries: 1
+timeout: 86400

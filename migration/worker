@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+base="$(cd "$(dirname "$0")" && pwd)"
+task="$(realpath "$2")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/migration.XXXXXXXX")"
+trap 'rm -rf "$scratch"' EXIT
+cd "$scratch"
+run() {
+    local side=$1 home=$2 heap=$3
+    java --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -Xmx"$heap" -Djava.io.tmpdir="$scratch" -Dupdate.autoCreateFields=false \
+        -Dsolr.autoSoftCommit.maxTime=-1 -Dsolr.autoCommit.maxTime=300000 \
+        -cp "$base/build/${side,,}:$home/server/solr-webapp/webapp/WEB-INF/lib/*:$home/server/lib/ext/*:$home/server/lib/*:$home/lib/*" \
+        "$side" "$task"
+}
+read_index() { run Reader "${SOLR9:-/opt/solr9}" "${READER_HEAP:-2g}"; }
+write_index() { run Writer "${SOLR10:-/opt/solr10}" "${WRITER_HEAP:-12g}"; }
+case "$1" in
+    scan) read_index ;;
+    build|direct|transform) read_index | write_index ;;
+    assemble|verify) write_index ;;
+    *) echo "Unknown migration task $1" >&2; exit 2 ;;
+esac

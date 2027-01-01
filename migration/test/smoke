@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# This test uses temporary embedded cores only.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+: "${SOLR9:?Set SOLR9 to an unpacked Solr 9.10 distribution}"
+: "${SOLR10:?Set SOLR10 to an unpacked Solr 10.1 distribution}"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+export READER_HEAP=512m WRITER_HEAP=1g
+migration/compile
+python migration/test/fixture.py "$work"
+python - "$work" <<'PY'
+import json
+from pathlib import Path
+import sys
+from solradm.migration.plan import Inventory, Spec
+from solradm.migration.engine import make_plan, Run
+
+work = Path(sys.argv[1])
+fixture = json.loads((work / "task.json").read_text())
+spec = Spec(source={"collection":"original"}, target={"collection":"nested"}, work=str(work),
+            parts=2, parallelism=2, writers=2, batch_parents=3, retries=0, reader_heap="512m", writer_heap="1g")
+inv = Inventory(key="id", similarity="cosine", router={"name":"compositeId"},
+                sources={"shard1":{"range":"80000000-7fffffff", "index":fixture["index"],
+                                   "segments":fixture["segments"], "count":11}},
+                destinations={"first":{"range":"80000000-ffffffff"}, "second":{"range":"0-7fffffff"}})
+state = work / "state"
+make_plan(state, spec, inv, "build")
+run = Run(state)
+try:
+    run.execute()
+    run.validate()
+except Exception:
+    for path in (state / "logs").glob("*.log"):
+        print(path.read_text()[-3000:], file=sys.stderr)
+    raise
+summary = run.summary()
+assert summary["parents"] == 11 and summary["vectors"] == 68
+assert summary["histogram"][0] == 1 and summary["histogram"][50] == 1
+assert all(run.expected(j)["parents"] for j in run.jobs.values() if j["action"] == "assemble")
+print("Verified 11 live parents, 68 embeddings, deleted and sparse records, both routed shards")
+PY

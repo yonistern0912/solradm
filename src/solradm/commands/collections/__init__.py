@@ -6,6 +6,7 @@ from . import (
     lifecycle,
     list_collections,
     maintenance,
+    migrate,
     parquet_export,
     query,
     reindex,

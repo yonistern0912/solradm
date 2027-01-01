@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+for side in reader writer; do
+    if [[ $side == reader ]]; then home=${SOLR9:-/opt/solr9}; else home=${SOLR10:-/opt/solr10}; fi
+    mkdir -p "build/$side"
+    javac -proc:none --release 21 -cp "$home/server/solr-webapp/webapp/WEB-INF/lib/*:$home/server/lib/ext/*" \
+        -d "build/$side" common/*.java "$side"/*.java
+done

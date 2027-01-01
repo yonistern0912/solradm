@@ -1,0 +1,13 @@
+<!-- Merge into the Solr 10 schema. Use the existing unique key type for _root_.
+     Replace cosine and HNSW settings with those of the source. Keep the
+     existing single-valued _version_ long field with DocValues. -->
+<schema-fragment>
+  <field name="_root_" type="string" indexed="true" stored="false" docValues="true" multiValued="false"/>
+  <fieldType name="_nest_path_" class="solr.NestPathField"/>
+  <field name="_nest_path_" type="_nest_path_" docValues="true"/>
+  <fieldType name="embedding_768" class="solr.DenseVectorField" vectorDimension="768"
+             vectorEncoding="FLOAT32" similarityFunction="cosine" knnAlgorithm="hnsw"
+             hnswM="16" hnswEfConstruction="100"/>
+  <field name="embedding" type="embedding_768" indexed="true" stored="true" multiValued="false"/>
+  <field name="vector_slot" type="pint" indexed="true" stored="true" multiValued="false"/>
+</schema-fragment>

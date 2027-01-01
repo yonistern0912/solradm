@@ -140,6 +140,10 @@ Execute a Lucene query and pretty‑print the results. Requests target coordinat
 - `--param` – repeatable arbitrary query parameter of the form `name=value`.
 - `--debug` – include the debug section from Solr in the output.
 
+### `migrate` — Solr 9.10 to 10.1 nested vector migration
+
+Use [the migration runbook](./migration.md) for `plan`, `benchmark`, `start`, `status`, `pause`, `resume`, `validate` and `abort`. This workflow uses read-only access to committed Lucene indexes. It runs locally or in OpenShift Jobs and does not require an import handler.
+
 ### `reindex --source <collection> --target <collection> [--source-context <ctx> | --source-parquet <glob>] [--target-context <ctx>[,<ctx>...]] [--handler <path>] [--fq <query>] [--commit] [--optimize] (--shards <spec> | --all)`
 Reindex documents into one or more target collections using the DataImportHandler, reading from a source collection or from Parquet files. You must specify either `--shards` to target specific source shards or `--all` to reindex every shard from the source collection. The `--shards` option uses the shard number syntax (for example `1,3-5,2+3-7,+4-16`). With several target contexts the targets are filled at the same time and shown together.
 - `--source` – collection to read from.
