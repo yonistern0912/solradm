@@ -1,0 +1,25 @@
+# Local example. Edit URLs, collection names and absolute paths before planning.
+source:
+  url: http://localhost:8983/solr
+  collection: products
+  version: auto
+target:
+  url: http://localhost:8983/solr
+  collection: products_v2
+  version: auto
+
+# Copy recoverable fields as-is, including fields named vector_N.
+transform: identity
+# Use a fresh writable target. For staging only, change direct to build.
+strategy: direct
+install: false
+work: /srv/reindex
+index: "/mnt/source/{core}/data/index"
+worker: migration/worker
+parallelism: 2
+readers: 2
+writers: 4
+reader_heap: 2g
+writer_heap: 4g
+# Set this to the desired final counts. Omit to reproduce the source topology.
+replicas: {NRT: 1, TLOG: 0, PULL: 0}

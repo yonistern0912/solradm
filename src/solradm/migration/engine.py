@@ -79,7 +79,8 @@ class Run:
         parents = sum(r["parents"] for r in done)
         vectors = sum(r["vectors"] for r in done)
         return dict(run=self.plan["run"], status=status, action=self.plan["action"],
-                    jobs=dict(Counter(j["status"] for j in self.jobs.values())),
+                    source_version=self.inv.source_version, target_version=self.inv.target_version,
+                    transform=self.spec.transform, jobs=dict(Counter(j["status"] for j in self.jobs.values())),
                     expected=self.plan["expected"], parents=parents, vectors=vectors,
                     histogram=[sum(bins) for bins in zip(*(r["histogram"] for r in done))],
                     seconds=round(duration, 2), parents_per_second=round(parents / duration, 2) if duration else 0,
@@ -102,9 +103,10 @@ class Run:
 
     def _task(self, job):
         spec = self.spec
-        task = spec.model_dump(include={"work", "prefix", "slots", "parts", "dimensions", "derived", "projection",
+        task = spec.model_dump(include={"work", "transform", "prefix", "slots", "parts", "dimensions", "derived", "projection",
                                        "readers", "writers", "batch_bytes", "batch_parents", "inflight"})
         task.update(action=job["action"], key=self.inv.key, similarity=self.inv.similarity,
+                    sourceVersion=self.inv.source_version, targetVersion=self.inv.target_version,
                     layout=self.inv.layout(job["targets"]), output=job["output"],
                     destinations={k: self.inv.destinations[k].model_dump() for k in job["targets"]})
         if "source" in job:
@@ -163,7 +165,7 @@ class Run:
             path = (self.jobs[inputs[0]] if len(inputs) == 1 else check)["output"] + "/" + name
             target.async_admin(job["token"], "INSTALLSHARDDATA", spec.timeout, shard=name,
                                repository=spec.repository, location=spec.location.rstrip("/") + "/" + path)
-        verify_counts(target, _leader(target.collection()["shards"][name]), expected)
+        verify_counts(target, _leader(target.collection()["shards"][name]), expected, spec.transform)
         desired = spec.replicas or self.inv.replicas
         replicate(target, name, desired, job["token"], spec.timeout)
         return {"replicas": desired}
@@ -213,7 +215,7 @@ class Run:
                 for replica in replicas:
                     if replica["state"] != "active":
                         raise ValueError(f"Replica not active: {replica['core']}")
-                    verify_counts(target, replica, expected)
+                    verify_counts(target, replica, expected, self.spec.transform)
             with ThreadPoolExecutor(max_workers=self.spec.parallelism) as pool:
                 list(pool.map(verify, state["shards"].items()))
         if rescan:

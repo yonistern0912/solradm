@@ -6,14 +6,19 @@ scratch="$(mktemp -d "${TMPDIR:-/tmp}/migration.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 cd "$scratch"
 run() {
-    local side=$1 home=$2 heap=$3
+    local side=$1 home=$2 heap=$3 release
+    release=$(<"$base/build/${side,,}/release")
+    if [[ ! -r "$home/server/solr-webapp/webapp/WEB-INF/lib/solr-core-$release.jar" ]]; then
+        echo "$side compiled for Solr $release but loaded from $home. Set both homes and rerun migration/compile." >&2
+        return 1
+    fi
     java --enable-native-access=ALL-UNNAMED --add-modules jdk.incubator.vector -Xmx"$heap" -Djava.io.tmpdir="$scratch" -Dupdate.autoCreateFields=false \
         -Dsolr.autoSoftCommit.maxTime=-1 -Dsolr.autoCommit.maxTime=300000 \
         -cp "$base/build/${side,,}:$home/server/solr-webapp/webapp/WEB-INF/lib/*:$home/server/lib/ext/*:$home/server/lib/*:$home/lib/*" \
         "$side" "$task"
 }
-read_index() { run Reader "${SOLR9:-/opt/solr9}" "${READER_HEAP:-2g}"; }
-write_index() { run Writer "${SOLR10:-/opt/solr10}" "${WRITER_HEAP:-12g}"; }
+read_index() { run Reader "${SOLR_SOURCE_HOME:-${SOLR9:-/opt/source}}" "${READER_HEAP:-2g}"; }
+write_index() { run Writer "${SOLR_TARGET_HOME:-${SOLR10:-/opt/target}}" "${WRITER_HEAP:-12g}"; }
 case "$1" in
     scan) read_index ;;
     build|direct|transform) read_index | write_index ;;

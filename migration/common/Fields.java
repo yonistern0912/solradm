@@ -12,18 +12,30 @@ final class Fields {
     }
     final Map<String,SchemaField> stored = new HashMap<>();
     final List<Column> columns = new ArrayList<>();
-    final StoredFields documents;
+    final IndexAccess documents;
 
     Fields(LeafReader leaf, IndexSchema schema, Task task, boolean source) throws IOException {
-        documents = leaf.storedFields();
+        documents = new IndexAccess(leaf);
+        if (source && leaf.getFieldInfos().fieldInfo("_nest_path_") != null)
+            throw new IllegalArgumentException("Expected a flat source. Nested input would lose block boundaries.");
         for (FieldInfo info : leaf.getFieldInfos()) {
             String name = info.name;
             if (task.skip.contains(name)) continue;
             SchemaField field = schema.getField(name);
             if (schema.isCopyFieldTarget(field)) continue;
             if (source && task.slot(name) >= 0) {
-                if (info.getVectorDimension() != task.dimensions || info.getVectorEncoding() != VectorEncoding.FLOAT32)
+                if (info.getVectorDimension() != task.dimensions)
                     throw new IllegalArgumentException("Expected indexed FLOAT32 vector: " + name);
+                continue;
+            }
+            if (!task.nested && info.getVectorDimension() > 0 && !field.stored()) {
+                // Identity can recover indexed-only FLOAT32 vectors from the index.
+                var cursor = VectorCursor.open(leaf, info);
+                if (cursor != null) columns.add((doc, row) -> {
+                    var it = cursor.docs();
+                    if (it.docID() < doc) it.advance(doc);
+                    if (it.docID() == doc) row.put(name, floats(cursor.value()));
+                });
                 continue;
             }
             if (field.stored()) {
@@ -60,10 +72,7 @@ final class Fields {
                     var values = leaf.getSortedSetDocValues(name);
                     columns.add((doc, row) -> {
                         if (values.advanceExact(doc)) {
-                            var list = new ArrayList<>(values.docValueCount());
-                            for (int i = values.docValueCount(); i > 0; --i)
-                                list.add(type.toObject(field, values.lookupOrd(values.nextOrd())));
-                            row.put(name, list);
+                            row.put(name, IndexAccess.sorted(values, field));
                         }
                     });
                 }
@@ -71,6 +80,12 @@ final class Fields {
                     + ". Restore original values or explicitly classify the field as derived.");
             }
         }
+    }
+
+    static List<Float> floats(float[] values) {
+        var list = new ArrayList<Float>(values.length);
+        for (float value : values) list.add(value);
+        return list;
     }
 
     private static Object number(org.apache.solr.schema.FieldType type, long n, boolean sorted) {

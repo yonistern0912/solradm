@@ -5,7 +5,6 @@ import java.util.concurrent.*;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.store.*;
 import org.apache.solr.client.solrj.SolrClient;
-import org.apache.solr.client.solrj.impl.HttpJdkSolrClient;
 import org.apache.solr.client.solrj.request.UpdateRequest;
 import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.params.ModifiableSolrParams;
@@ -31,10 +30,9 @@ public final class Writer {
             String name = destinations.next();
             audits.put(name, new Audit());
             if (task.action.equals("direct") || task.action.equals("verify")) {
-                var client = new HttpJdkSolrClient.Builder(task.job.get("destinations").get(name).get("base").asText());
-                if (System.getenv("SOLR_TARGET_USER") != null)
-                    client.withBasicAuthCredentials(System.getenv("SOLR_TARGET_USER"), System.getenv("SOLR_TARGET_PASSWORD"));
-                clients.put(name, client.build());
+                String url = task.job.get("destinations").get(name).get("base").asText();
+                clients.put(name, SolrAccess.client(url, System.getenv("SOLR_TARGET_USER"),
+                    System.getenv("SOLR_TARGET_PASSWORD")));
             }
         }
     }
@@ -113,7 +111,7 @@ public final class Writer {
                 }
                 var root = mapping.transform(row);
                 String dest = mapping.route(root);
-                var children = root.getFieldValues(Mapping.CHILDREN);
+                var children = task.nested ? root.getFieldValues(Mapping.CHILDREN) : null;
                 audits.get(dest).add(row, children == null ? 0 : children.size());
                 if (!task.action.equals("transform")) batches.add(dest, root, size);
                 if (++parents % 100000 == 0) System.err.println("migration_parents_total " + parents);
@@ -142,7 +140,7 @@ public final class Writer {
         var core = cores.get(dest);
         var ref = core.getSolrCoreState().getIndexWriter(core);
         try {
-            // Directory overload copies completed Solr 10 segments, retaining their HNSW graphs.
+            // Directory overload copies completed target segments, retaining their HNSW graphs.
             for (var input : inputs) {
                 try (var dir = FSDirectory.open(task.work.resolve(input.asText()))) {
                     ref.get().addIndexes(dir);

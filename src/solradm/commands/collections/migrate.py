@@ -1,4 +1,4 @@
-"""High-volume nested vector migration. Keep the existing /dataimport command separate."""
+"""High-volume reindexing and nested vector migration. Keep the existing /dataimport command separate."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ from solradm.migration.solr import discover
 from .subapp import app
 
 migration = typer.Typer(no_args_is_help=True)
-app.add_typer(migration, name="migrate", help="Migrate flat vector shards to a nested Solr 10 collection.")
+app.add_typer(migration, name="migrate", help="Reindex flat collections or convert vectors to children on Solr 9 and 10.")
 
 
 class Stage(StrEnum):

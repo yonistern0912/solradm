@@ -1,9 +1,11 @@
 # Replace the example hosts, PVC templates and image before running.
 source:
+  version: auto
   collection: products9
   url: https://solr9.example.org/solr
   context: production
 target:
+  version: auto
   collection: products10
   url: https://solr10.example.org/solr
 
@@ -21,6 +23,8 @@ kube:
   # secret: migration-solr-target
 
 # build creates verified Lucene directories. direct writes to an empty live pilot.
+# Set identity for a flat reindex. Match both releases in the worker image.
+transform: flat_to_nested
 strategy: build
 # For production installation, prepare a fresh read-only target and set true.
 install: false

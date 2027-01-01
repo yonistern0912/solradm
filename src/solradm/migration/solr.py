@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +10,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .plan import Destination, Endpoint, Inventory, SourceShard, Spec, fingerprint
+from .plan import Destination, Endpoint, Inventory, SourceShard, Spec, check_versions, fingerprint
 
 
 class AdminFailure(RuntimeError):
@@ -65,6 +66,24 @@ class Solr:
         result = self.call("admin/collections", action="CLUSTERSTATUS", collection=self.name)
         return result["cluster"]["collections"][self.name]
 
+    def version(self, state):
+        # One request per unique node, even when many shards share a node.
+        nodes = {_base(replica) for shard in state["shards"].values()
+                 for replica in shard["replicas"].values() if replica["state"] == "active"}
+
+        def release(base):
+            info = self.call("admin/info/system", base=base)
+            version = info.get("lucene", {}).get("solr-spec-version", "")
+            if not re.fullmatch(r"(9|10)\.\d+\.\d+", version):
+                raise ValueError(f"Expected a Solr 9.x or 10.x release on {base}, got {version!r}")
+            return version
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            versions = set(pool.map(release, sorted(nodes)))
+        if len(versions) != 1:
+            raise ValueError(f"Expected a single {self.side} Solr version, found {sorted(versions)}")
+        return versions.pop()
+
     def schema(self):
         schema = self.call(f"{self.name}/schema")["schema"]
         schema["fields"] = self.call(f"{self.name}/schema/fields", showDefaults="true")["fields"]
@@ -78,7 +97,7 @@ class Solr:
         for chain in chains:
             if (str(chain.get("default")).lower() == "true" and
                     "add-schema-fields" in str(chain.get("processor", ""))):
-                raise ValueError("Set update.autoCreateFields=false before loading nested documents")
+                raise ValueError("Set update.autoCreateFields=false before migrating documents")
 
     def count(self, replica, query):
         result = self.call(replica["core"] + "/select", base=_base(replica), distrib="false", rows=0, q=query)
@@ -112,28 +131,33 @@ def _schema_check(spec, source, target):
     if key != target["uniqueKey"]:
         raise ValueError("Source and target unique keys differ")
     fields = {f["name"]: f for f in target["fields"]}
-    for name in ("_root_", "_nest_path_", "_version_", "embedding", "vector_slot", key):
-        if name not in fields:
-            raise ValueError(f"Missing target field {name}")
+    nested = spec.transform == "flat_to_nested"
     types = {t["name"]: t for t in target["fieldTypes"]}
-    vector = types[fields["embedding"]["type"]]
-    if (not fields["embedding"].get("stored") or not fields["embedding"].get("indexed")
-            or fields["embedding"].get("multiValued") or not fields["vector_slot"].get("stored")
-            or not fields["_root_"].get("indexed") or not fields["_root_"].get("docValues")
-            or not fields["_version_"].get("docValues") or not fields["_nest_path_"].get("docValues")
-            or fields["_root_"]["type"] != fields[key]["type"]
-            or not types[fields["_nest_path_"]["type"]]["class"].endswith("NestPathField")):
-        raise ValueError("Check nested fields, stored embeddings, _root_ and _version_ DocValues")
+    if key not in fields or not fields.get("_version_", {}).get("docValues"):
+        raise ValueError("Missing target unique key or _version_ DocValues")
+    if nested:
+        for name in ("_root_", "_nest_path_", "_version_", "embedding", "vector_slot", key):
+            if name not in fields:
+                raise ValueError(f"Missing target field {name}")
+        vector = types[fields["embedding"]["type"]]
+        if (not fields["embedding"].get("stored") or not fields["embedding"].get("indexed")
+                or fields["embedding"].get("multiValued") or not fields["vector_slot"].get("stored")
+                or not fields["_root_"].get("indexed") or not fields["_root_"].get("docValues")
+                or not fields["_version_"].get("docValues") or not fields["_nest_path_"].get("docValues")
+                or fields["_root_"]["type"] != fields[key]["type"]
+                or not types[fields["_nest_path_"]["type"]]["class"].endswith("NestPathField")):
+            raise ValueError("Check nested fields, stored embeddings, _root_ and _version_ DocValues")
     original_types = {t["name"]: t for t in source["fieldTypes"]}
-    if {key, "embedding", "vectors", "vector_slot"} & set(spec.derived):
+    reserved = {"embedding", "vectors", "vector_slot"} if nested else set()
+    if (reserved | {key}) & set(spec.derived):
         raise ValueError("A migration field is marked as derived")
     for f in source["fields"]:
         name = f["name"]
         if name in ("_version_", "_root_", "_nest_path_", "_nest_parent_") or name in spec.derived:
             continue
-        if name in ("embedding", "vector_slot", "vectors"):
+        if name in reserved:
             raise ValueError(f"Reserved source field {name}")
-        if name.startswith(spec.prefix) and name[len(spec.prefix):].isdigit():
+        if nested and name.startswith(spec.prefix) and name[len(spec.prefix):].isdigit():
             if not f.get("indexed") or int(name[len(spec.prefix):]) >= spec.slots:
                 raise ValueError(f"Check slot count and indexed vectors for {name}")
             continue
@@ -147,6 +171,8 @@ def _schema_check(spec, source, target):
         if dest and (f.get("multiValued") != dest.get("multiValued")
                      or (not dest.get("stored") and not dest.get("docValues"))):
             raise ValueError(f"Check target cardinality and retrievability for {name}")
+    if not nested:
+        return key, None
     matches = [original_types[f["type"]] for f in source["fields"] + source.get("dynamicFields", [])
                if f["name"].startswith(spec.prefix) and
                (f["name"][len(spec.prefix):].isdigit() or f["name"] == spec.prefix + "*")]
@@ -167,6 +193,8 @@ def readonly(collection):
 
 def check_target(spec, inventory, target, *, fresh=False):
     state = target.collection()
+    if target.version(state) != inventory.target_version:
+        raise ValueError("Target Solr version changed since planning")
     if (state["router"] != inventory.router or
             {k: s["range"] for k, s in state["shards"].items()} !=
             {k: d.range for k, d in inventory.destinations.items()} or
@@ -191,6 +219,8 @@ def discover(spec: Spec):
         raise ValueError("Freeze writes and hard-commit the source before capturing the manifest")
     if src["router"] != dst["router"]:
         raise ValueError("Routing semantics must match across clusters")
+    source_version, target_version = source.version(src), target.version(dst)
+    check_versions(spec, source_version, target_version)
     schemas = source.schema(), target.schema()
     key, similarity = _schema_check(spec, *schemas)
     destinations = {name: Destination(range=shard["range"], base=_base(_leader(shard)), core=_leader(shard)["core"])
@@ -214,7 +244,8 @@ def discover(spec: Spec):
         sources = dict(pool.map(identify, src["shards"].items()))
     replicas = {kind: max(sum(r["type"] == kind for r in shard["replicas"].values())
                           for shard in src["shards"].values()) for kind in ("NRT", "TLOG", "PULL")}
-    inv = Inventory(key=key, similarity=similarity, router=src["router"], sources=sources,
+    inv = Inventory(source_version=source_version, target_version=target_version, transform=spec.transform,
+                    key=key, similarity=similarity, router=src["router"], sources=sources,
                     destinations=destinations, source_schema=fingerprint(schemas[0]),
                     target_schema=fingerprint(schemas[1]), replicas=replicas)
     if spec.install or spec.strategy == "direct":
@@ -222,9 +253,9 @@ def discover(spec: Spec):
     return inv
 
 
-def verify_counts(target, replica, expected):
-    roots = target.count(replica, "-_nest_path_:*")
+def verify_counts(target, replica, expected, transform):
     total = target.count(replica, "*:*")
+    roots = total if transform == "identity" else target.count(replica, "-_nest_path_:*")
     if roots != expected["parents"] or total - roots != expected["vectors"]:
         raise ValueError(f"Count mismatch on {replica['core']}: roots={roots}, children={total-roots}")
 

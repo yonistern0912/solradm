@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
 
 Name = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$")]
+Release = Annotated[str, Field(pattern=r"^(?:9|10)\.[0-9]+\.[0-9]+$")]
+Transform = Literal["identity", "flat_to_nested"]
 
 
 class Model(BaseModel):
@@ -19,6 +21,7 @@ class Model(BaseModel):
 
 class Endpoint(Model):
     collection: Name
+    version: str = Field("auto", pattern=r"^(?:auto|(?:9|10)\.[0-9]+(?:\.[0-9]+)?)$")
     url: str = ""
     context: str | None = None
 
@@ -51,6 +54,7 @@ class Spec(Model):
     pvc: str = "{pod}"
     kube: OpenShift | None = None
     worker: str = "migration/worker"
+    transform: Transform = "flat_to_nested"
     strategy: Literal["build", "direct"] = "build"
     install: bool = False
     repository: str | None = None
@@ -119,7 +123,10 @@ class Destination(Model):
 
 class Inventory(Model):
     key: Name
-    similarity: Literal["cosine", "dot_product", "euclidean", "maximum_inner_product"]
+    source_version: Release
+    target_version: Release
+    transform: Transform = "flat_to_nested"
+    similarity: Literal["cosine", "dot_product", "euclidean", "maximum_inner_product"] | None = None
     router: dict[str, str]
     sources: dict[Name, SourceShard]
     destinations: dict[Name, Destination]
@@ -129,6 +136,8 @@ class Inventory(Model):
 
     @model_validator(mode="after")
     def coverage(self):
+        if self.transform == "flat_to_nested" and not self.similarity:
+            raise ValueError("Missing vector similarity in nested migration inventory")
         if self.router.get("name") != "compositeId":
             raise ValueError("Only compositeId with stable routing or router.field is supported")
         for shards in (self.sources, self.destinations):
@@ -153,11 +162,26 @@ def fingerprint(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def check_versions(spec: Spec, source: str, target: str):
+    for side, version in (("source", source), ("target", target)):
+        pin = getattr(spec, side).version
+        if pin not in ("auto", version, version.rsplit(".", 1)[0]):
+            raise ValueError(f"{side} version {version} does not match {pin}")
+    if source.startswith("10.") and target.startswith("9."):
+        raise ValueError("Solr 10 to 9 downgrades are unsupported")
+    if spec.install and tuple(map(int, target.split(".")[:2])) < (9, 3):
+        raise ValueError("INSTALLSHARDDATA requires Solr 9.3 or later. Use strategy: direct")
+
+
 def partition(spec: Spec, inv: Inventory, action: str, selected: set[str] | None = None) -> dict:
     """Every source document belongs to one interval. The Java router chooses its final slice."""
     if selected is not None and (not selected or selected - inv.sources.keys()):
         raise ValueError("Unknown or empty set of source shards")
-    if inv.key in spec.derived or any(f.startswith(spec.prefix) for f in spec.derived):
+    check_versions(spec, inv.source_version, inv.target_version)
+    if spec.transform != inv.transform:
+        raise ValueError("Inventory transform changed. Capture a new inventory")
+    if inv.key in spec.derived or (spec.transform == "flat_to_nested" and
+                                   any(f.startswith(spec.prefix) for f in spec.derived)):
         raise ValueError("Cannot discard a unique key or vector field")
     jobs = {}
     for name, shard in sorted(inv.sources.items(), key=lambda pair: -(pair[1].weight or pair[1].count)):

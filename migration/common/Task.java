@@ -13,6 +13,7 @@ final class Task implements AutoCloseable {
     final JsonNode job;
     final String action, key, prefix;
     final int dimensions;
+    final boolean nested, primitiveArrays;
     final Path work;
     final String configHash;
     final CoreContainer container;
@@ -21,6 +22,16 @@ final class Task implements AutoCloseable {
 
     Task(String file, boolean source, Collection<String> cores) throws Exception {
         job = JSON.readTree(Path.of(file).toFile());
+        String actual = SolrCore.class.getPackage().getSpecificationVersion();
+        String expected = str(source ? "sourceVersion" : "targetVersion");
+        if (!expected.equals(actual))
+            throw new IllegalStateException("Expected Solr " + expected + ", worker loaded " + actual);
+        nested = switch (str("transform")) {
+            case "identity" -> false;
+            case "flat_to_nested" -> true;
+            default -> throw new IllegalArgumentException("Unknown transform");
+        };
+        primitiveArrays = supportsArrays(str("sourceVersion")) && supportsArrays(str("targetVersion"));
         action = str("action");
         key = str("key");
         prefix = str("prefix");
@@ -58,7 +69,20 @@ final class Task implements AutoCloseable {
     String str(String key) { return job.required(key).asText(); }
     int num(String key) { return job.required(key).asInt(); }
 
+    private static boolean supportsArrays(String version) {
+        return version.startsWith("10.") || Integer.parseInt(version.split("[.]")[1]) >= 9;
+    }
+
+    // Primitive float[] support in JavaBin arrived in Solr 9.9.
+    Object vector(float[] values) {
+        if (primitiveArrays) return values.clone();
+        var list = new ArrayList<Float>(values.length);
+        for (float value : values) list.add(value);
+        return list;
+    }
+
     int slot(String field) {
+        if (!nested) return -1;
         if (!field.startsWith(prefix)) return -1;
         String suffix = field.substring(prefix.length());
         if (suffix.isEmpty() || !suffix.chars().allMatch(Character::isDigit)) return -1;

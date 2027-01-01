@@ -13,7 +13,10 @@ public class Fixture {
                 doc.setField("price_d", i + 0.25);
                 doc.setField("flags_ss", List.of("second", "first", "first"));
                 doc.setField("dv_i", i * 17);
-                for (int slot = 0; slot < 50; ++slot) {
+                if (task.job.path("plain").asBoolean()) {
+                    doc.setField("vectors", "not a child field");
+                    doc.setField("vector_0", "ordinary value " + i);
+                } else for (int slot = 0; slot < 50; ++slot) {
                     if (i == 0 || (i != 1 && slot != 0 && slot != 4)) continue;
                     var vector = new ArrayList<Float>();
                     for (int d = 0; d < task.dimensions; ++d) vector.add((d + i + slot + 1) / 1024f);

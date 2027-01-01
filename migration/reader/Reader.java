@@ -8,9 +8,9 @@ import org.apache.lucene.store.FSDirectory;
 import org.apache.solr.common.util.JavaBinCodec;
 import org.apache.solr.schema.IndexSchema;
 
-/** Committed Lucene 9 reader. A missing terminal frame always invalidates the result. */
+/** Committed Lucene index reader. A missing terminal frame always invalidates the result. */
 public final class Reader {
-    private record Vector(String field, FloatVectorValues values) {}
+    private record Vector(String field, VectorCursor values) {}
     private final LongAdder parents = new LongAdder(), vectors = new LongAdder();
     private final long[] histogram;
     private final Task task;
@@ -27,11 +27,11 @@ public final class Reader {
     private void scan(LeafReader leaf, int from, int until) throws Exception {
         var fields = new Fields(leaf, schema, task, true);
         var live = leaf.getLiveDocs();
-        var heap = new PriorityQueue<Vector>(Comparator.comparingInt(v -> v.values().docID()));
+        var heap = new PriorityQueue<Vector>(Comparator.comparingInt(v -> v.values().docs().docID()));
         for (FieldInfo field : leaf.getFieldInfos()) {
             if (task.slot(field.name) < 0) continue;
-            var it = leaf.getFloatVectorValues(field.name);
-            if (it != null && it.advance(from) < until) heap.add(new Vector(field.name, it));
+            var it = VectorCursor.open(leaf, field);
+            if (it != null && it.docs().advance(from) < until) heap.add(new Vector(field.name, it));
         }
         var frame = new ByteArrayOutputStream(16384);
         long[] counts = new long[histogram.length];
@@ -40,13 +40,13 @@ public final class Reader {
             boolean deleted = live != null && !live.get(doc);
             var row = deleted ? null : fields.read(doc);
             int count = 0;
-            while (!heap.isEmpty() && heap.peek().values().docID() == doc) {
+            while (!heap.isEmpty() && heap.peek().values().docs().docID() == doc) {
                 var vector = heap.remove();
                 if (!deleted) {
-                    row.put(vector.field(), vector.values().vectorValue().clone());
+                    row.put(vector.field(), task.vector(vector.values().value()));
                     count++;
                 }
-                if (vector.values().nextDoc() < until) heap.add(vector);
+                if (vector.values().docs().nextDoc() < until) heap.add(vector);
             }
             if (deleted) continue;
             if (row.get(task.key) == null) throw new IOException("Missing unique key in " + leaf + "/" + doc);

@@ -18,11 +18,20 @@ final class Verify {
         for (var context : index.leaves()) {
             var leaf = context.reader();
             var fields = new Fields(leaf, schema, task, false);
+            var versions = DocValues.getNumeric(leaf, "_version_");
+            if (!task.nested) {
+                for (int i = 0; i < leaf.maxDoc(); i++) {
+                    if (!versions.advanceExact(i) || versions.longValue() <= 0)
+                        throw new IOException("Missing version metadata");
+                    mapping.verifyTree(dest, fields.read(i), List.of(), audit);
+                }
+                continue;
+            }
             var path = DocValues.getSorted(leaf, "_nest_path_");
             var roots = DocValues.getSorted(leaf, "_root_");
-            var versions = DocValues.getNumeric(leaf, "_version_");
-            var vectors = leaf.getFloatVectorValues(Mapping.VECTOR);
-            var it = vectors == null ? null : vectors.iterator();
+            var field = leaf.getFieldInfos().fieldInfo(Mapping.VECTOR);
+            var vectors = field == null ? null : VectorCursor.open(leaf, field);
+            var it = vectors == null ? null : vectors.docs();
             var children = new ArrayList<Map<String,Object>>();
             String owner = null;
             long version = 0;
@@ -39,7 +48,7 @@ final class Verify {
                     owner = id;
                     version = versions.longValue();
                     if (it == null || it.nextDoc() != i ||
-                        !Arrays.equals(vectors.vectorValue(it.index()), Mapping.floats(row.get(Mapping.VECTOR))))
+                        !Arrays.equals(vectors.value(), Mapping.floats(row.get(Mapping.VECTOR))))
                         throw new IOException("Stored/indexed vector mismatch: " + id);
                     children.add(row);
                 } else {
@@ -57,8 +66,9 @@ final class Verify {
     private static Map<String,Object> original(Task task, IndexSchema schema, SolrDocument doc) {
         var row = new TreeMap<String,Object>();
         doc.forEach((name, value) -> {
-            if (!name.equals(Mapping.CHILDREN) && !task.skip.contains(name)
-                    && !schema.isCopyFieldTarget(schema.getField(name))) row.put(name, value);
+            if ((!task.nested || !name.equals(Mapping.CHILDREN)) && !task.skip.contains(name)
+                    && !schema.isCopyFieldTarget(schema.getField(name)))
+                row.put(name, value instanceof float[] v ? Fields.floats(v) : value);
         });
         return row;
     }
@@ -66,8 +76,10 @@ final class Verify {
     static void remote(Task task, Mapping mapping, String dest, SolrClient client, String core,
                        IndexSchema schema, Audit audit) throws Exception {
         var params = new ModifiableSolrParams();
-        params.set("q", "*:*").set("fq", "-_nest_path_:*").set("distrib", false)
-            .set("fl", task.str("projection") + ",[child limit=-1]").set("sort", task.key + " asc")
+        if (task.nested) params.set("fq", "-_nest_path_:*");
+        params.set("q", "*:*").set("distrib", false)
+            .set("fl", task.str("projection") + (task.nested ? ",[child limit=-1]" : ""))
+            .set("sort", task.key + " asc")
             .set("rows", 256);
         String cursor = "*";
         while (true) {
@@ -78,7 +90,7 @@ final class Verify {
                 throw new IOException("Incomplete verification page");
             for (var doc : page.getResults()) {
                 var children = new ArrayList<Map<String,Object>>();
-                var values = doc.getFieldValues(Mapping.CHILDREN);
+                var values = task.nested ? doc.getFieldValues(Mapping.CHILDREN) : null;
                 if (values != null) for (Object child : values)
                     children.add(original(task, schema, (SolrDocument)child));
                 mapping.verifyTree(dest, original(task, schema, doc), children, audit);

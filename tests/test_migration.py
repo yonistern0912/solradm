@@ -21,7 +21,7 @@ def spec(**options):
 
 def inventory(source=(LOW, HIGH), target=(ALL,)):
     return Inventory(
-        key="id", similarity="cosine", router={"name": "compositeId"},
+        source_version="9.10.0", target_version="10.1.0", key="id", similarity="cosine", router={"name": "compositeId"},
         sources={f"shard{i}": dict(range=r, count=10, segments="segments_a", index=f"/index/{i}")
                  for i, r in enumerate(source)},
         destinations={f"dest{i}": dict(range=r) for i, r in enumerate(target)})
@@ -132,6 +132,7 @@ def test_preflight_blocks_schema_guessing_and_nonempty_destination():
     target.collection = lambda: {"router": inv.router, "shards": {"dest0": dict(
         range=ALL, state="active", replicas={"n1": dict(leader="true", state="active", type="NRT")})}}
     target.schema = lambda: {}
+    target.version = lambda state: "10.1.0"
     chain = {"processor": "add-schema-fields", "default": "true"}
     target.call = lambda endpoint, **kw: ({"config": {"updateRequestProcessorChain": [chain]}}
                                           if "config" in endpoint else {"response": {"numFound": 1}})
@@ -190,3 +191,107 @@ def test_openshift_spec_example_and_secret(tmp_path):
     assert pod["containers"][0]["envFrom"] == [{"secretRef": {"name": "target-basic"}}]
     assert any("ephemeral" in v for v in pod["volumes"])
     assert all(v["name"] != "source" for v in pod["volumes"])
+
+
+@pytest.mark.parametrize(("source", "target"), [
+    ("9.0.0", "9.2.1"), ("9.6.1", "9.10.0"), ("9.9.0", "10.0.0"),
+    ("10.0.0", "10.1.0"), ("10.1.0", "10.1.0"),
+])
+def test_reindex_pins_worker_pair_on_every_task(tmp_path, source, target):
+    cfg = spec(transform="identity")
+    cfg.source.version = source.rsplit(".", 1)[0]
+    cfg.target.version = target
+    inv = inventory()
+    inv.source_version, inv.target_version, inv.transform = source, target, "identity"
+    inv.similarity = None
+    engine.make_plan(tmp_path / "run", cfg, inv, "build")
+    run = engine.Run(tmp_path / "run")
+    assert run.summary()["source_version"] == source
+    assert run.summary()["target_version"] == target
+    assert run.summary()["transform"] == "identity"
+    task = run._task(dict(run.jobs["read-shard0-0"], output="out"))
+    assert task["transform"] == "identity"
+    assert task["sourceVersion"] == source and task["targetVersion"] == target
+    assert task["similarity"] is None
+
+
+def test_version_detection_checks_each_node_and_rejects_mixed_versions():
+    from solradm.migration.solr import Solr
+
+    target = Solr(spec().target.model_copy(update={"url": "http://localhost:18993/solr"}), "target")
+    nodes = {"http://a/solr": "10.0.0", "http://b/solr": "10.0.0"}
+    calls = []
+    state = {"shards": {str(i): {"replicas": {"replica": {"state": "active", "base_url": base}}}
+                        for i, base in enumerate([*nodes, *nodes])}}
+
+    def info(path, base):
+        assert path == "admin/info/system"
+        calls.append(base)
+        return {"lucene": {"solr-spec-version": nodes[base]}}
+
+    target.call = info
+    assert target.version(state) == "10.0.0"
+    assert sorted(calls) == sorted(nodes)
+    nodes["http://a/solr"] = "10.1.0"
+    with pytest.raises(ValueError, match="single target"):
+        target.version(state)
+    nodes["http://a/solr"] = "8.11.2"
+    with pytest.raises(ValueError, match="release"):
+        target.version(state)
+
+
+def test_reject_mismatched_versions_transforms_and_unsupported_install():
+    inv = inventory()
+    with pytest.raises(ValueError, match="transform changed"):
+        partition(spec(transform="identity"), inv, "build")
+    cfg = spec()
+    cfg.source.version = "9.1"
+    with pytest.raises(ValueError, match="does not match"):
+        partition(cfg, inv, "build")
+    inv.source_version, inv.target_version = "10.0.0", "9.10.0"
+    with pytest.raises(ValueError, match="downgrades"):
+        partition(spec(), inv, "direct")
+    inv.source_version, inv.target_version = "9.1.0", "9.2.1"
+    assert partition(spec(strategy="direct"), inv, "direct")
+    with pytest.raises(ValueError, match="INSTALLSHARDDATA"):
+        partition(spec(install=True, location="/repo"), inv, "build")
+    inv.target_version = "9.3.0"
+    assert partition(spec(install=True, location="/repo"), inv, "build")
+
+
+def test_identity_handles_plain_and_reserved_fields_without_nested_schema():
+    from solradm.migration.solr import _schema_check, verify_counts
+
+    fields = [dict(name=name, type="string", stored=True, multiValued=False)
+              for name in ("id", "vectors", "vector_999", "embedding", "vector_slot")]
+    fields.append(dict(name="_version_", type="long", docValues=True))
+    schema = dict(uniqueKey="id", fields=fields, fieldTypes=[])
+    assert _schema_check(spec(transform="identity"), schema, schema) == ("id", None)
+    with pytest.raises(ValueError, match="Missing target field"):
+        _schema_check(spec(), schema, schema)
+    target = SimpleNamespace(count=lambda replica, q: {"*:*": 4}[q])
+    verify_counts(target, {"core": "test"}, {"parents": 4, "vectors": 0}, "identity")
+    with pytest.raises(ValueError, match="Count mismatch"):
+        verify_counts(target, {"core": "test"}, {"parents": 3, "vectors": 0}, "identity")
+
+
+def test_target_upgrade_blocks_live_resume():
+    from solradm.migration.solr import check_target
+
+    target = SimpleNamespace(collection=lambda: {}, version=lambda state: "10.1.1")
+    with pytest.raises(ValueError, match="version changed"):
+        check_target(spec(), inventory(), target)
+
+
+def test_local_reindex_example_and_version_constraints():
+    import yaml
+
+    example = Path(__file__).resolve().parents[1] / "migration/reindex.yaml"
+    data = yaml.safe_load(example.read_text())
+    settings = Spec.model_validate(data)
+    assert settings.source.version == settings.target.version == "auto"
+    assert settings.strategy == "direct" and settings.transform == "identity"
+    for bad in (9.10, "9", "8.11.2", "10.0.0-SNAPSHOT", "11.0.0"):
+        data["target"]["version"] = bad
+        with pytest.raises(ValueError):
+            Spec.model_validate(data)

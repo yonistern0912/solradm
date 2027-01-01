@@ -1,7 +1,6 @@
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
-import java.time.Instant;
 import java.util.*;
 import org.apache.solr.common.SolrInputDocument;
 import org.apache.solr.common.cloud.*;
@@ -47,16 +46,18 @@ final class Mapping {
         this.task = task;
         var layout = Task.JSON.convertValue(task.job.required("layout"),
             new com.fasterxml.jackson.core.type.TypeReference<Map<String,Object>>() {});
-        target = ClusterState.collectionFromObjects("destination", layout, 0, Instant.EPOCH, null);
+        target = SolrAccess.collection(layout);
         routeField = task.job.path("layout").path("router").path("field").asText(null);
+        if (!schema.getUniqueKeyField().getName().equals(task.key) || !schema.getField("_version_").hasDocValues())
+            throw new IllegalArgumentException("Incompatible target unique key or _version_ field");
+        if (!task.nested) return;
         var sf = schema.getField(VECTOR);
         if (!(sf.getType() instanceof DenseVectorField vector) || !sf.indexed() || !sf.stored()
                 || sf.multiValued() || vector.getDimension() != task.dimensions
                 || !vector.getSimilarityFunction().name().equalsIgnoreCase(task.str("similarity"))
                 || !schema.getField(SLOT).stored() || !schema.getField("_root_").indexed()
-                || !schema.getField("_root_").hasDocValues() || !schema.getField("_version_").hasDocValues()
-                || !schema.getField("_nest_path_").hasDocValues()
-                || !schema.getUniqueKeyField().getName().equals(task.key))
+                || !schema.getField("_root_").hasDocValues()
+                || !schema.getField("_nest_path_").hasDocValues())
             throw new IllegalArgumentException("Incompatible nested target schema");
     }
 
@@ -70,6 +71,11 @@ final class Mapping {
 
     SolrInputDocument transform(Map<String,Object> row) {
         String id = row.get(task.key).toString();
+        if (!task.nested) {
+            var flat = new SolrInputDocument();
+            row.forEach(flat::setField);
+            return flat;
+        }
         if (id.contains(RESERVED)) throw new IllegalArgumentException("Reserved ID namespace: " + id);
         var root = new SolrInputDocument();
         var children = new TreeMap<Integer,SolrInputDocument>();
@@ -82,14 +88,15 @@ final class Mapping {
                 root.setField(name, entry.getValue());
                 continue;
             }
-            if (!(entry.getValue() instanceof float[] v) || v.length != task.dimensions)
+            var v = floats(entry.getValue());
+            if (v.length != task.dimensions)
                 throw new IllegalArgumentException("Invalid vector " + id + "/" + name);
             for (float n : v) if (!Float.isFinite(n))
                 throw new IllegalArgumentException("Non-finite vector " + id + "/" + name);
             var child = new SolrInputDocument();
             child.setField(task.key, id + RESERVED + slot);
             child.setField(SLOT, slot);
-            child.setField(VECTOR, v);
+            child.setField(VECTOR, entry.getValue());
             if (routeField != null) child.setField(routeField, row.get(routeField));
             children.put(slot, child);
         }
@@ -108,7 +115,7 @@ final class Mapping {
             int slot = ((Number)child.get(SLOT)).intValue();
             if (slot < 0 || slot >= task.num("slots") || !(id + RESERVED + slot).equals(child.get(task.key))
                     || (routeField != null && !Objects.equals(row.get(routeField), child.get(routeField)))
-                    || row.put(task.prefix + slot, floats(child.get(VECTOR))) != null)
+                    || row.put(task.prefix + slot, task.vector(floats(child.get(VECTOR)))) != null)
                 throw new IOException("Incorrect child ownership or slot for " + id);
         }
         audit.add(row, children.size());

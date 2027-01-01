@@ -1,9 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+
+# Compile each side against its own distribution. Solr and Lucene minor versions
+# can change APIs independently, including within Solr 9.
 for side in reader writer; do
-    if [[ $side == reader ]]; then home=${SOLR9:-/opt/solr9}; else home=${SOLR10:-/opt/solr10}; fi
+    if [[ $side == reader ]]; then
+        home=${SOLR_SOURCE_HOME:-${SOLR9:-/opt/source}}
+    else
+        home=${SOLR_TARGET_HOME:-${SOLR10:-/opt/target}}
+    fi
+    lib="$home/server/solr-webapp/webapp/WEB-INF/lib"
+    jars=("$lib"/solr-core-*.jar)
+    if [[ ${#jars[@]} != 1 || ! -f ${jars[0]} || ! ${jars[0]##*/} =~ ^solr-core-((9|10)\.([0-9]+)\.[0-9]+)\.jar$ ]]; then
+        echo "Expected one Solr 9.x or 10.x release in $lib" >&2
+        exit 1
+    fi
+    version=${BASH_REMATCH[1]} major=${BASH_REMATCH[2]} minor=${BASH_REMATCH[3]}
+    if [[ $side == reader ]]; then source_major=$major
+    elif (( source_major > major )); then
+        echo "Solr 10 to 9 downgrades are unsupported" >&2
+        exit 1
+    fi
+    vectors="lucene$major" fields=modern client=modern
+    if (( major == 9 && minor < 3 )); then vectors=early9 fields=early9; fi
+    if (( major == 9 && minor < 6 )); then client=classic; fi
+    echo "Compiling $side for Solr $version"
+    sources=(common/*.java "$side"/*.java "compat/$vectors/VectorCursor.java" "compat/$fields/IndexAccess.java")
+    if [[ $side == writer ]]; then sources+=("compat/$client/SolrAccess.java"); fi
     mkdir -p "build/$side"
-    javac -proc:none --release 21 -cp "$home/server/solr-webapp/webapp/WEB-INF/lib/*:$home/server/lib/ext/*" \
-        -d "build/$side" common/*.java "$side"/*.java
+    javac -proc:none --release 21 -cp "$lib/*:$home/server/lib/ext/*" -d "build/$side" "${sources[@]}"
+    echo "$version" > "build/$side/release"
 done

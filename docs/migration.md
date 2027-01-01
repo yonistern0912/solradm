@@ -1,14 +1,16 @@
 # Migrating flat vectors to nested documents
 
+For a flat reindex without changing document structure, follow the [reindex guide](./reindex.md). It also explains how to select releases, install the CLI and build a matching worker. This page covers `transform: flat_to_nested`, the default for existing migration configurations.
+
 Run `solradm coll migrate` from a Linux coordinator with durable local storage. It launches isolated Java workers locally or as OpenShift Jobs. The coordinator never receives document payloads. It saves a SQLite journal, an inventory export, failure details and Prometheus textfile metrics under the state directory.
 
-The reader opens a committed Solr 9.10 index with Lucene 9.12.3. A bounded pipe carries length-framed JavaBin records with primitive float arrays into a separate Solr 10.1 JVM. The writer creates one child in `vectors` per populated `vector_N`. It keeps the root key, sets the child key to `<root>#vector#<N>`, stores the numeric `vector_slot`, and indexes and stores `embedding`. A missing slot stays missing. A root without vectors remains searchable.
+The reader opens a committed index with the source release's Lucene. A bounded pipe carries length-framed JavaBin records into a JVM running the target release. The workers use primitive float arrays when both releases support them and lists for older versions. The writer creates one child in `vectors` per populated `vector_N`. It keeps the root key, sets the child key to `<root>#vector#<N>`, stores the numeric `vector_slot`, and indexes and stores `embedding`. A missing slot stays missing. A root without vectors remains searchable.
 
 ## Prepare the target and the worker
 
 1. Back up the source collection, configset and routing information. Verify a restore on a disposable cluster. Keep the original collection available for rollback.
-2. Create an independent Solr 10.1 cluster with Java 21 and a new collection with one NRT leader per shard. Keep application writes away from it. Start with the same 464 ranges. Different shard counts are supported for the same `compositeId` router and routing field. Custom per-request routing that cannot be reproduced from the root is unsupported.
-3. Port the configset to Solr 10. Merge the definitions inside `migration/nested-fields.xml` into the target schema. Retain existing business fields and analyzers. Use a string unique key, a matching indexed `_root_` with DocValues, `_nest_path_` and a numeric `_version_` with DocValues. Remove obsolete vector slot definitions. Reserve `vectors`, `vector_slot`, `embedding` and the child ID delimiter. Leave `vectors` as a pseudo-field. Disable automatic field creation with `update.autoCreateFields=false`. Do not require parent-only fields on children.
+2. For the 9.10 to 10.1 example, create an independent Solr 10.1 cluster with Java 21 and a new collection with one NRT leader per shard. Keep application writes away from it. Start with the same 464 ranges. Different shard counts are supported for the same `compositeId` router and routing field. Custom per-request routing that cannot be reproduced from the root is unsupported.
+3. Port the configset to Solr 10. Merge the definitions inside `migration/nested-fields.xml` into the target schema. Retain existing business fields and analyzers. Use a string unique key, a matching indexed `_root_` with DocValues, `_nest_path_` and a numeric `_version_` with DocValues. For a 9.x destination, keep the 9.x parameter names and adapt the example schema to that release. Remove obsolete vector slot definitions. Reserve `vectors`, `vector_slot`, `embedding` and the child ID delimiter. Leave `vectors` as a pseudo-field. Disable automatic field creation with `update.autoCreateFields=false`. Do not require parent-only fields on children.
 4. Match the source similarity and FLOAT32 encoding. Translate `hnswMaxConnections` to `hnswM` and `hnswBeamWidth` to `hnswEfConstruction`. Preserve the source values initially. Use a fixed update chain that accepts full nested documents, generates versions, runs the nested processor and avoids repeated enrichment. Enable the update log. Test atomic updates before release.
 5. Supply trusted, unmodified copies of the two runtime configsets under `<work>/source/conf` and `<work>/target/conf`. The embedded cores start with private copies on scratch storage. Include synonyms, dictionaries and all referenced files. The supplied images use the slim distributions. Pin compatible full distributions or add your codecs and plugins to the respective worker classpaths if required. Test configsets with cluster-only plugins in the embedded runtime before scheduling a full build.
 6. Build the worker from the repository root and make the image available in the worker namespace.
@@ -17,7 +19,7 @@ The reader opens a committed Solr 9.10 index with Lucene 9.12.3. A bounded pipe 
 docker build -t registry.example.org/search/solradm-migration:1 migration
 ```
 
-Use the exact deployed patch versions when rebuilding, for example with `--build-arg SOURCE=solr:9.10.0-slim`. The coordinator uses the project's normal Python environment. For local workers set absolute `SOLR9` and `SOLR10` paths pointing at unpacked distributions and put JDK 21 on PATH. Run `migration/compile`. The embedded smoke test `migration/test/smoke` compiles both workers and exercises a real 9.10 fixture with deletions, gaps, a 50-vector record, partitioned reads and two output ranges.
+Use the exact deployed patch versions when rebuilding, for example with `--build-arg SOURCE=solr:9.10.0-slim`. The coordinator uses the project's normal Python environment. For local workers set absolute `SOLR_SOURCE_HOME` and `SOLR_TARGET_HOME` paths pointing at unpacked distributions and put JDK 21 on PATH. Run `migration/compile`. The embedded smoke test `migration/test/smoke` compiles both workers and exercises a real source fixture with deletions, gaps, a 50-vector record, partitioned reads and two output ranges.
 
 ## OpenShift and PowerFlex
 
@@ -79,7 +81,7 @@ Each run checks parent and vector totals, source commit identity, configset cons
 
 Original stored values take precedence over DocValues. Sorted-set DocValues cannot recover duplicates or insertion order. Restore sensitive fields from authoritative data if needed. The reader rejects unsupported populated columns. List only reproducible generated fields in `derived`. Audit all copy destinations, since the reader assumes they are purely derived. Changing the router, field semantics or input data requires a new plan.
 
-Use a root filter for normal searches. A parent-level vector search uses these Solr 10.1 parameters, substituting a real 768-value query vector.
+Use a root filter for normal searches. The parent-level search below requires Solr 10.1 query features. Check the query support on earlier destinations before choosing them. For 10.1, use these parameters, substituting a real 768-value query vector.
 
 ```text
 q={!parent which=$roots score=max v=$kids}
